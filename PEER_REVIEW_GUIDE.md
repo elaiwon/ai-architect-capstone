@@ -113,7 +113,7 @@ A useful review:
 - Notes what's working as well as what's missing — pattern recognition includes recognising good decisions
 - Suggests a specific improvement — "consider specifying whether the toxicity filter runs inline before the response reaches the user, or async after"
 
-A review that says "good work, nice architecture, maybe add more detail to the governance section" is not useful feedback. It's also not the kind of review that earns the peer reviewer certificate.
+A review that says "good work, nice architecture, maybe add more detail to the governance section" is not useful feedback.
 
 ---
 
@@ -123,4 +123,4 @@ Peer review is a professional skill — the same skill used in technical design 
 
 The expectation is: you read the proposal seriously, watch enough of the presentation to have a view on the technical claims, and write a review that the author could act on. That's roughly 1–2 hours per review.
 
-Two reviews to unlock the incentives. More if you find value in it.
+Two reviews to unlock the bonus video. More if you find value in it.

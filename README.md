@@ -84,7 +84,6 @@ The 14-day peer review window is a guideline, not enforced. Faster reviews benef
 ## Peer Review Incentives
 
 Completing two peer reviews unlocks:
-- **Peer Reviewer Certificate** (PDF) — a credential distinct from the Udemy completion certificate, suitable for LinkedIn
 - **Bonus instructor walkthrough video** — the instructor works through one scenario live, making architectural decisions out loud. Unlocked via a course resource link shared with confirmed reviewers.
 
 The LinkedIn Showcase option (generating an article and video from your submission using the course's production pipeline) is documented in [`SHOWCASE_GUIDE.md`](SHOWCASE_GUIDE.md) — coming post-launch.
