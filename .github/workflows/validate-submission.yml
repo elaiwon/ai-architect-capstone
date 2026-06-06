@@ -1,0 +1,190 @@
+name: Validate Submission
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check submission structure
+        id: check
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          DIR="submissions/$AUTHOR"
+          echo "author=$AUTHOR" >> "$GITHUB_OUTPUT"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+          # Skip the example directory
+          if [ "$AUTHOR" = "_EXAMPLE" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ ! -d "$DIR" ]; then
+            echo "status=missing_dir" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          MISSING=""
+          [ ! -f "$DIR/presentation-link.md" ] && MISSING="$MISSING presentation-link.md"
+          [ ! -f "$DIR/metadata.json" ] && MISSING="$MISSING metadata.json"
+          if [ ! -f "$DIR/proposal.pdf" ] && [ ! -f "$DIR/proposal.md" ]; then
+            MISSING="$MISSING proposal.pdf"
+          fi
+
+          if [ -n "$MISSING" ]; then
+            echo "status=missing_files" >> "$GITHUB_OUTPUT"
+            echo "missing=$MISSING" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Parse metadata
+        id: metadata
+        if: steps.check.outputs.status == 'ok'
+        env:
+          AUTHOR: ${{ steps.check.outputs.author }}
+        run: |
+          METADATA="submissions/$AUTHOR/metadata.json"
+          if [ -f "$METADATA" ]; then
+            SCENARIO=$(python3 -c "
+          import json, sys
+          try:
+              d = json.load(open('$METADATA'))
+              print(d.get('scenario', '').lower().strip())
+          except Exception as e:
+              print('')
+          ")
+            echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure scenario labels exist
+        if: steps.metadata.outputs.scenario != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const labels = [
+              { name: 'healthbridge', color: '0075ca', description: 'Scenario A — HealthBridge' },
+              { name: 'lexai',        color: 'e4e669', description: 'Scenario B — LexAI' },
+              { name: 'retailmind',   color: 'd93f0b', description: 'Scenario C — RetailMind' },
+            ];
+            for (const label of labels) {
+              try {
+                await github.rest.issues.getLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: label.name,
+                });
+              } catch {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ...label,
+                });
+              }
+            }
+
+      - name: Apply scenario label
+        if: steps.metadata.outputs.scenario != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const scenario = '${{ steps.metadata.outputs.scenario }}';
+            const valid = ['healthbridge', 'lexai', 'retailmind'];
+            if (valid.includes(scenario)) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                labels: [scenario],
+              });
+            }
+
+      - name: Post validation comment
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const status   = '${{ steps.check.outputs.status }}';
+            const author   = '${{ steps.check.outputs.author }}';
+            const missing  = '${{ steps.check.outputs.missing }}'.trim();
+            const scenario = '${{ steps.metadata.outputs.scenario }}';
+
+            const scenarioLabels = {
+              healthbridge: 'A — HealthBridge',
+              lexai:        'B — LexAI',
+              retailmind:   'C — RetailMind',
+            };
+
+            let body;
+
+            if (status === 'missing_dir') {
+              body = `## ❌ Submission directory not found
+
+Your files must be in \`submissions/${author}/\` but that directory wasn't found in this PR.
+
+**Expected structure:**
+\`\`\`
+submissions/${author}/
+  metadata.json
+  proposal.pdf
+  presentation-link.md
+\`\`\`
+
+Fork the repo, create that directory, add your files, and push again. See the [README](../README.md) for step-by-step instructions.`;
+
+            } else if (status === 'missing_files') {
+              body = `## ⚠️ Missing required files
+
+Found \`submissions/${author}/\` but these files are missing:
+
+${missing.split(' ').filter(Boolean).map(f => `- \`${f}\``).join('\n')}
+
+Add them and push to update this PR. Check [\`submissions/_EXAMPLE/\`](../submissions/_EXAMPLE/) for the expected content of each file.`;
+
+            } else {
+              const scenarioDisplay = scenarioLabels[scenario] || `\`${scenario}\` — check that \`metadata.json\` uses one of: healthbridge, lexai, retailmind`;
+              body = `## ✅ Submission validated
+
+**Scenario:** ${scenarioDisplay}
+**Submitter:** @${author}
+
+Your files are in order. Here is what happens next:
+
+### Peer reviews (required)
+
+Review **two other open submissions** using the rubric in [PEER_REVIEW_GUIDE.md](../PEER_REVIEW_GUIDE.md).
+
+1. Browse [open PRs](../../pulls?q=is%3Aopen+is%3Apr) — skip your own
+2. Read the proposal, watch at least the first 5 minutes of the presentation
+3. Open the PR → **Files changed** → **Review changes** → write your rubric-referenced review → **Comment**
+4. Repeat for a second PR
+
+**Target:** complete both reviews within 14 days.
+
+### After two reviews
+
+Contact the instructor via the Udemy course Q&A with a link to this PR and the two PRs you reviewed. You will receive:
+- Peer Reviewer Certificate PDF
+- Access link to the bonus instructor walkthrough video`;
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
