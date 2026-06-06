@@ -1,0 +1,107 @@
+name: Assign Peer Reviewers
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: read
+
+jobs:
+  assign:
+    # Only run when a scenario label is applied (healthbridge, lexai, retailmind)
+    if: contains(fromJSON('["healthbridge", "lexai", "retailmind"]'), github.event.label.name)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Assign two peer reviewers
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber  = context.issue.number;
+            const prAuthor  = context.payload.pull_request.user.login;
+
+            // Fetch all open PRs in this repo that are not this one
+            const allPRs = await github.paginate(
+              github.rest.pulls.list,
+              { owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100 }
+            );
+
+            const otherPRs = allPRs.filter(pr => pr.number !== prNumber);
+
+            if (otherPRs.length === 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body: `## 👥 Peer review assignment
+
+No other open submissions found yet — you're one of the first in. Check back in a day or two for submissions to review, or browse [closed PRs](../../pulls?q=is%3Apr+is%3Aclosed) for recent submissions that may still welcome feedback.`,
+              });
+              return;
+            }
+
+            // Build a pool of candidate reviewers:
+            // - authors of other open PRs
+            // - who are not already assigned as reviewers on this PR
+            const currentReviewers = context.payload.pull_request.requested_reviewers
+              .map(r => r.login);
+
+            const candidatePool = [
+              ...new Set(
+                otherPRs
+                  .map(pr => pr.user.login)
+                  .filter(login => login !== prAuthor && !currentReviewers.includes(login))
+              )
+            ];
+
+            if (candidatePool.length === 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body: `## 👥 Peer review assignment
+
+No eligible reviewers found right now (all other participants are already assigned). Browse [open PRs](../../pulls?q=is%3Aopen+is%3Apr) and leave a review directly — you don't need to be formally assigned.`,
+              });
+              return;
+            }
+
+            // Pick up to 2 reviewers at random from the pool
+            const shuffled = candidatePool.sort(() => Math.random() - 0.5);
+            const selected = shuffled.slice(0, Math.min(2, shuffled.length));
+
+            // Request reviews
+            try {
+              await github.rest.pulls.requestReviewers({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNumber,
+                reviewers: selected,
+              });
+            } catch (err) {
+              // GitHub may reject if a user cannot be added (outside-collaborator restrictions)
+              // Fall through and post the comment anyway
+              console.log(`Could not request reviewers formally: ${err.message}`);
+            }
+
+            const reviewerMentions = selected.map(r => `@${r}`).join(' and ');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: `## 👥 Peer reviewers assigned
+
+${reviewerMentions} — you've been matched to review this submission.
+
+**What to do:**
+1. Read the proposal (linked in the PR description)
+2. Watch at least the first 5 minutes of the presentation
+3. Go to **Files changed** → **Review changes** → write your rubric-referenced review → **Comment**
+
+Use the rubric in [PEER_REVIEW_GUIDE.md](../PEER_REVIEW_GUIDE.md). A useful review references specific rubric criteria and suggests specific improvements — not just "good work."
+
+**Timeline:** aim to complete within 14 days.`,
+            });

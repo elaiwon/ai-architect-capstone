@@ -1,0 +1,186 @@
+name: Instructor Review (Claude)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to review
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install anthropic
+
+      - name: Fetch PR data and run instructor review
+        uses: actions/github-script@v7
+        id: fetch
+        with:
+          script: |
+            const prNumber = ${{ github.event.inputs.pr_number }};
+
+            // Fetch the PR
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+
+            const author = pr.user.login;
+
+            // Fetch all reviews
+            const { data: reviews } = await github.rest.pulls.listReviews({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+
+            const reviewTexts = reviews
+              .filter(r => r.body && r.body.trim().length > 50)
+              .map(r => `Reviewer: @${r.user.login}\nState: ${r.state}\n\n${r.body}`)
+              .join('\n\n---\n\n');
+
+            // Write data for the Python script
+            const fs = require('fs');
+            fs.writeFileSync('/tmp/pr_data.json', JSON.stringify({
+              author,
+              pr_number: prNumber,
+              pr_title: pr.title,
+              pr_body: pr.body || '',
+              reviews: reviewTexts,
+              scenario: 'unknown',  // will be overridden by metadata.json
+            }));
+
+            core.setOutput('author', author);
+            core.setOutput('pr_number', prNumber);
+
+      - name: Read submission metadata
+        id: metadata
+        env:
+          AUTHOR: ${{ steps.fetch.outputs.author }}
+        run: |
+          METADATA="submissions/$AUTHOR/metadata.json"
+          PROPOSAL="submissions/$AUTHOR/proposal.md"
+
+          if [ -f "$METADATA" ]; then
+            SCENARIO=$(python3 -c "import json; d=json.load(open('$METADATA')); print(d.get('scenario','unknown'))")
+            echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -f "$PROPOSAL" ]; then
+            # Truncate proposal to 6000 tokens-worth of characters (~24000 chars)
+            python3 -c "
+          content = open('$PROPOSAL').read()
+          print(content[:24000] + ('...[truncated]' if len(content) > 24000 else ''))
+          " > /tmp/proposal_content.txt
+            echo "has_proposal=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No proposal.md found — will synthesise from reviews only." > /tmp/proposal_content.txt
+            echo "has_proposal=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate instructor review via Claude
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AUTHOR: ${{ steps.fetch.outputs.author }}
+          SCENARIO: ${{ steps.metadata.outputs.scenario }}
+          HAS_PROPOSAL: ${{ steps.metadata.outputs.has_proposal }}
+        run: |
+          python3 << 'PYEOF'
+          import anthropic
+          import json
+          import os
+
+          client = anthropic.Anthropic()
+
+          pr_data   = json.load(open('/tmp/pr_data.json'))
+          proposal  = open('/tmp/proposal_content.txt').read()
+          author    = os.environ['AUTHOR']
+          scenario  = os.environ['SCENARIO']
+          has_proposal = os.environ['HAS_PROPOSAL'] == 'true'
+
+          scenario_labels = {
+            'healthbridge': 'A — HealthBridge (clinical documentation AI)',
+            'lexai':        'B — LexAI (legal research and drafting)',
+            'retailmind':   'C — RetailMind (conversational search and shopping assistant)',
+          }
+          scenario_label = scenario_labels.get(scenario, scenario)
+
+          proposal_section = f"""
+          ## Proposal content
+          {proposal}
+          """ if has_proposal else "No proposal.md in the submission — synthesising from peer reviews only."
+
+          peer_reviews_section = pr_data['reviews'] if pr_data['reviews'] else "No peer reviews submitted yet."
+
+          prompt = f"""You are reviewing a capstone AI architecture proposal submitted to an AI Architect course.
+
+          Submission details:
+          - Author: @{author}
+          - Scenario: {scenario_label}
+
+          {proposal_section}
+
+          ## Peer reviews received
+          {peer_reviews_section}
+
+          Your task: write a structured instructor review. Your tone is direct and professional — like a senior architect giving feedback in a technical review board. Acknowledge what's working before identifying gaps. Be specific: name components, name tradeoffs, name metrics. Do not be vague.
+
+          Structure your review as follows:
+
+          ### What's working well
+          (2–3 specific strengths — things the author did that other students often miss)
+
+          ### The most important gap
+          (The single biggest architectural weakness or missing decision — one paragraph, specific)
+
+          ### Targeted feedback by section
+          For each of the six written sections (Problem Framing, System Architecture, Model Strategy, Governance, Operational Model, Executive Summary), 1–2 sentences: what's strong, what's missing or weak. Skip any section not present in the submission.
+
+          ### One thing to carry forward
+          A concrete architectural pattern, framework, or decision from this submission that the author should apply in future work — and why it's worth keeping.
+
+          Keep the total review to 400–600 words. Do not score the submission numerically."""
+
+          message = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}]
+          )
+
+          review_text = message.content[0].text
+          open('/tmp/instructor_review.txt', 'w').write(review_text)
+          print("Review generated successfully.")
+          PYEOF
+
+      - name: Post instructor review as PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const reviewText = fs.readFileSync('/tmp/instructor_review.txt', 'utf8');
+            const prNumber = ${{ github.event.inputs.pr_number }};
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: `## Instructor Review\n\n${reviewText}\n\n---\n*Generated via Claude — [trigger-instructor-review.yml](../.github/workflows/trigger-instructor-review.yml)*`,
+            });

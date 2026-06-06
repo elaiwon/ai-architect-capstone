@@ -1,0 +1,78 @@
+name: Check Review Eligibility
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: read
+
+jobs:
+  check:
+    # Only count non-dismissal reviews (approved or commented with content)
+    if: github.event.review.state != 'dismissed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Count reviews and notify if eligible
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const reviewer     = context.payload.review.user.login;
+            const reviewedPR   = context.payload.pull_request.number;
+
+            // Count how many PR reviews this user has submitted across the repo
+            // (excluding reviews on their own PRs)
+            const allPRs = await github.paginate(
+              github.rest.pulls.list,
+              { owner: context.repo.owner, repo: context.repo.repo, state: 'all', per_page: 100 }
+            );
+
+            let reviewCount = 0;
+            for (const pr of allPRs) {
+              // Skip their own PR
+              if (pr.user.login === reviewer) continue;
+
+              const reviews = await github.rest.pulls.listReviews({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+              });
+
+              const userReviews = reviews.data.filter(
+                r => r.user.login === reviewer && r.state !== 'DISMISSED'
+              );
+              if (userReviews.length > 0) reviewCount++;
+            }
+
+            if (reviewCount < 2) return;
+
+            // Find this reviewer's own submission PR (if any)
+            const theirPR = allPRs.find(pr => pr.user.login === reviewer);
+            if (!theirPR) return;
+
+            // Check whether we've already posted an eligibility comment on their PR
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: theirPR.number,
+            });
+
+            const alreadyPosted = comments.data.some(
+              c => c.body.includes('peer-review-complete')
+            );
+            if (alreadyPosted) return;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: theirPR.number,
+              body: `## ✅ Peer review requirement met <!-- peer-review-complete -->
+
+@${reviewer} — you've submitted ${reviewCount} peer reviews. You've unlocked:
+
+**Bonus instructor walkthrough video** — the instructor works through one capstone scenario live, making architectural decisions out loud.
+
+To claim it: post a message in the Udemy course Q&A with a link to this PR and the two PRs you reviewed. You'll receive the access link within a few days.`,
+            });
